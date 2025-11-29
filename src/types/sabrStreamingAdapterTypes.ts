@@ -14,6 +14,7 @@ import type {
 } from '../utils/Protos.js';
 
 import type { SabrFormat } from './shared.js';
+import type { SabrManifestMetadataByScope } from '../utils/sabrManifestParser.js';
 import type { CacheManager, RequestMetadataManager } from '../utils/index.js';
 
 export interface SabrRequestMetadata {
@@ -22,6 +23,7 @@ export interface SabrRequestMetadata {
   isInit?: boolean;
   isUMP?: boolean;
   isSABR?: boolean;
+  scopeId: string;
   streamInfo?: {
     playbackCookie?: PlaybackCookie;
     nextRequestPolicy?: NextRequestPolicy;
@@ -41,6 +43,14 @@ export interface SabrRequestMetadata {
 }
 
 export interface SabrOptions {
+  /**
+   * Parsed SABR manifest metadata, keyed by scope (e.g., root, ad-*).
+   */
+  manifestMetadataByScope: SabrManifestMetadataByScope;
+  /**
+   * Active scope identifier.
+   */
+  scopeId: string;
   /**
    * Whether to enable caching of SABR segments.
    * @default true

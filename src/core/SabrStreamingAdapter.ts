@@ -1,4 +1,4 @@
-import { MAX_INT32_VALUE, base64ToU8, EnabledTrackTypes, parseRangeHeader } from '../utils/shared.js';
+import { MAX_INT32_VALUE, base64ToU8, buildSabrFormat, EnabledTrackTypes, parseRangeHeader } from '../utils/shared.js';
 import { fromFormat, fromMediaHeader } from '../utils/formatKeyUtils.js';
 import { Logger } from '../utils/Logger.js';
 
@@ -13,6 +13,7 @@ import {
   SabrContextWritePolicy,
   VideoPlaybackAbrRequest,
   type BufferedRange,
+  type ClientInfo,
   type FormatId,
   type ReloadPlaybackContext,
   type SabrContextUpdate,
@@ -27,7 +28,8 @@ import type {
   SabrPlayerAdapter
 } from '../types/sabrStreamingAdapterTypes.js';
 
-import type { SabrFormat } from '../types/shared.js';
+import type { FormatStream, SabrFormat } from '../types/shared.js';
+import type { SabrManifestMetadata, SabrManifestMetadataByScope } from '../utils/sabrManifestParser.js';
 
 interface InitializedFormat {
   lastSegmentMetadata: {
@@ -41,8 +43,22 @@ interface InitializedFormat {
 }
 
 type OnSnackbarMessageCb = (snackbarMessage: SnackbarMessage) => void;
-type OnReloadPlayerResponseCb = (reloadPlaybackContext: ReloadPlaybackContext) => Promise<void>;
+type OnReloadPlayerResponseCb = (reloadPlaybackContext: ReloadPlaybackContext, scopeId: string) => Promise<void>;
 type OnMintPoTokenCallback = () => Promise<string>;
+
+interface ScopeState {
+  sabrFormats: SabrFormat[];
+  serverAbrStreamingUrl: string;
+  ustreamerConfig: string;
+  clientInfo?: ClientInfo;
+  poToken?: string;
+  sabrContexts: Map<number, SabrContextUpdate>;
+  activeSabrContextTypes: Set<number>;
+  initializedFormats: Map<string, InitializedFormat>;
+  lastPlaybackCookie?: PlaybackCookie;
+  lastPlayerTimeSecs: number;
+  requestNumber: number;
+}
 
 const TAG = 'SabrStreamingAdapter';
 
@@ -74,20 +90,14 @@ const UMP_REQUEST_BODY = new Uint8Array([ 120, 0 ]);
 export class SabrStreamingAdapter {
   private readonly playerAdapter: SabrPlayerAdapter;
   private readonly requestMetadataManager: RequestMetadataManager;
-  private readonly initializedFormats = new Map<string, InitializedFormat>();
   private readonly logger = Logger.getInstance();
 
-  private options: SabrOptions;
-  private ustreamerConfig?: string;
-  private serverAbrStreamingUrl?: string;
+  private manifestMetadataByScope: SabrManifestMetadataByScope;
+  private scopeId: string;
+  private scopeStates = new Map<string, ScopeState>();
 
-  private sabrFormats: SabrFormat[] = [];
-  private sabrContexts = new Map<number, SabrContextUpdate>();
-  private activeSabrContextTypes = new Set<number>();
-  private lastPlaybackCookie?: PlaybackCookie;
-  private lastPlayerTimeSecs = 0;
+  private options: SabrOptions;
   private cacheManager: CacheManager | null = null;
-  private requestNumber = 0;
 
   private activeDelayPromise: Promise<void> | null = null;
   private onReloadPlayerResponseCallback?: OnReloadPlayerResponseCb;
@@ -129,9 +139,19 @@ export class SabrStreamingAdapter {
       ...options
     };
 
-    if (options.playerAdapter) {
-      this.playerAdapter = options.playerAdapter;
-    } else throw new SabrAdapterError('A player adapter is required.');
+    if (!options.playerAdapter) {
+      throw new SabrAdapterError('A player adapter is required.');
+    }
+    if (!options.manifestMetadataByScope) {
+      throw new SabrAdapterError('Manifest metadata by scope is required.');
+    }
+    if (!options.scopeId) {
+      throw new SabrAdapterError('Scope id is required.');
+    }
+
+    this.playerAdapter = options.playerAdapter;
+    this.manifestMetadataByScope = options.manifestMetadataByScope;
+    this.scopeId = options.scopeId;
 
     if (this.options.enableCaching) {
       this.cacheManager = new CacheManager(
@@ -141,6 +161,7 @@ export class SabrStreamingAdapter {
     }
 
     this.requestMetadataManager = new RequestMetadataManager();
+    this.setScope(this.scopeId);
   }
 
   /**
@@ -154,37 +175,80 @@ export class SabrStreamingAdapter {
   }
 
   /**
-   * Sets the initial server abr streaming URL.
-   * @throws SabrAdapterError if the adapter has been disposed.
-   */
-  public setStreamingURL(url?: string) {
-    this.checkDisposed();
-    this.serverAbrStreamingUrl = url;
-  }
-
-  /**
-   * Sets the ustreamer configuration for SABR requests.
-   * @throws SabrAdapterError if the adapter has been disposed.
-   */
-  public setUstreamerConfig(ustreamerConfig?: string) {
-    this.checkDisposed();
-    this.ustreamerConfig = ustreamerConfig;
-  }
-
-  /**
-   * Sets the available SABR formats for streaming.
-   * @throws SabrAdapterError if the adapter has been disposed.
-   */
-  public setServerAbrFormats(sabrFormats: SabrFormat[]) {
-    this.checkDisposed();
-    this.sabrFormats = sabrFormats;
-  }
-
-  /**
    * Returns the cache manager instance, if caching is enabled.
    */
   public getCacheManager(): CacheManager | null {
     return this.cacheManager;
+  }
+
+  public setScope(scopeId: string): void {
+    const state = this.buildScopeState(scopeId);
+    this.scopeId = scopeId;
+    this.scopeStates.set(scopeId, state);
+  }
+
+  public updateScopeMetadata(scopeId: string, metadata: SabrManifestMetadata): void {
+    this.manifestMetadataByScope[scopeId] = metadata;
+    this.setScope(scopeId);
+  }
+
+  private buildScopeState(scopeId: string): ScopeState {
+    const metadata = this.manifestMetadataByScope[scopeId];
+    if (!metadata) {
+      throw new SabrAdapterError(`Unknown SABR scope: ${scopeId}`);
+    }
+
+    const streamingData = metadata.streamingData ?? {};
+    const rawAdaptiveFormats = streamingData.adaptiveFormats ?? metadata.adaptiveFormats;
+    const serverAbrStreamingUrl = streamingData.serverAbrStreamingUrl ?? metadata.serverAbrStreamingUrl;
+    const ustreamerConfig = metadata.ustreamerConfig
+      ?? streamingData.ustreamerConfig
+      ?? metadata.playerConfig?.mediaCommonConfig?.mediaUstreamerRequestConfig?.videoPlaybackUstreamerConfig;
+    const clientInfo = metadata.clientInfo ?? streamingData.clientInfo ?? metadata.playerConfig?.clientInfo;
+    const poToken = metadata.poToken ?? streamingData.poToken;
+
+    if (!rawAdaptiveFormats?.length) {
+      throw new SabrAdapterError(`Missing adaptive formats for scope ${scopeId}`);
+    }
+    if (!serverAbrStreamingUrl) {
+      throw new SabrAdapterError(`Missing server ABR streaming URL for scope ${scopeId}`);
+    }
+    if (!ustreamerConfig) {
+      throw new SabrAdapterError(`Missing uStreamer config for scope ${scopeId}`);
+    }
+
+    const sabrFormats = rawAdaptiveFormats.map((format) => buildSabrFormat(format as unknown as FormatStream));
+    const existingState = this.scopeStates.get(scopeId);
+
+    return {
+      sabrFormats,
+      serverAbrStreamingUrl,
+      ustreamerConfig,
+      clientInfo,
+      poToken,
+      sabrContexts: existingState?.sabrContexts ?? new Map(),
+      activeSabrContextTypes: existingState?.activeSabrContextTypes ?? new Set(),
+      initializedFormats: existingState?.initializedFormats ?? new Map(),
+      lastPlaybackCookie: existingState?.lastPlaybackCookie,
+      lastPlayerTimeSecs: existingState?.lastPlayerTimeSecs ?? 0,
+      requestNumber: existingState?.requestNumber ?? 0
+    };
+  }
+
+  private getScopeState(): ScopeState {
+    const state = this.scopeStates.get(this.scopeId);
+    if (!state) {
+      throw new SabrAdapterError(`No state found for scope ${this.scopeId}`);
+    }
+    return state;
+  }
+
+  private getScopeStateById(scopeId: string): ScopeState {
+    const state = this.scopeStates.get(scopeId);
+    if (!state) {
+      throw new SabrAdapterError(`No state found for scope ${scopeId}`);
+    }
+    return state;
   }
 
   private setupInterceptors(): void {
@@ -202,26 +266,36 @@ export class SabrStreamingAdapter {
     const originalUri = new URL(request.url);
 
     if (originalUri.protocol === SABR_CONSTANTS.PROTOCOL) {
+      const keyParam = originalUri.searchParams.get(SABR_CONSTANTS.KEY_PARAM) || '';
+      const lastColon = keyParam.lastIndexOf(':');
+      if (lastColon === -1) {
+        throw new SabrAdapterError(`Invalid SABR key parameter: ${keyParam}`);
+      }
+      const formatKey = keyParam.slice(0, lastColon);
+      const scopeId = keyParam.slice(lastColon + 1);
+      this.logger.debug(TAG, `Processing SABR request from ${keyParam} for formatKey=${formatKey}, scopeId=${scopeId}`);
+      if (!formatKey || !scopeId) {
+        throw new SabrAdapterError(`Invalid SABR key parameter: ${keyParam}`);
+      }
+
+      if (scopeId !== this.scopeId) {
+        this.setScope(scopeId);
+      }
+
+      const state = this.getScopeState();
+
       if (this.activeDelayPromise)
         await this.activeDelayPromise;
 
-      if (!this.serverAbrStreamingUrl) {
-        throw new SabrAdapterError('Server ABR URL not set.');
-      }
-
-      if (!this.sabrFormats.length) {
-        throw new SabrAdapterError('No SABR formats available.');
-      }
-
-      const requestNumber = String(this.requestNumber++);
+      const requestNumber = String(state.requestNumber++);
 
       // Set the request number in the URL so we can identify it later (and also for the server).
-      const sabrUrl = new URL(this.serverAbrStreamingUrl || '');
+      const sabrUrl = new URL(state.serverAbrStreamingUrl || '');
       sabrUrl.searchParams.set('rn', requestNumber);
       request.url = sabrUrl.toString();
 
-      const currentFormat = this.sabrFormats.find(
-        (format) => fromFormat(format) === (originalUri.searchParams.get(SABR_CONSTANTS.KEY_PARAM) || '')
+      const currentFormat = state.sabrFormats.find(
+        (format) => fromFormat(format) === formatKey
       );
 
       if (!currentFormat)
@@ -231,11 +305,14 @@ export class SabrStreamingAdapter {
        * If the player's current time is earlier than the last recorded time (e.g., the user seeks backward), we clear the initialized format metadata.
        * This prevents the adapter from using stale data, which could lead to requesting segments that are ahead of the new playback position.
        */
-      if (this.playerAdapter.getPlayerTime() < this.lastPlayerTimeSecs) {
-        this.initializedFormats.clear();
+      if (this.playerAdapter.getPlayerTime() < state.lastPlayerTimeSecs) {
+        state.initializedFormats.clear();
       }
       
-      const activeFormats = this.playerAdapter.getActiveTrackFormats(currentFormat, this.sabrFormats);
+      const activeFormats = this.playerAdapter.getActiveTrackFormats(currentFormat, state.sabrFormats);
+      if (!activeFormats.audioFormat && !activeFormats.videoFormat) {
+        throw new SabrAdapterError('Could not determine active formats for current request.');
+      }
       const videoPlaybackAbrRequest = await this.createVideoPlaybackAbrRequest(request, currentFormat, activeFormats);
 
       if (currentFormat.height) {
@@ -243,7 +320,7 @@ export class SabrStreamingAdapter {
         videoPlaybackAbrRequest.clientAbrState!.lastManualSelectedResolution = currentFormat.height;
       }
 
-      const formatToDiscard = this.addBufferingInfoToAbrRequest(videoPlaybackAbrRequest, currentFormat, activeFormats);
+      const formatToDiscard = this.addBufferingInfoToAbrRequest(videoPlaybackAbrRequest, currentFormat, activeFormats, state);
 
       if (formatToDiscard) {
         videoPlaybackAbrRequest.selectedFormatIds.push(formatToDiscard);
@@ -254,7 +331,7 @@ export class SabrStreamingAdapter {
       }
 
       if (this.options.enableVerboseRequestLogging)
-        this.logger.debug(TAG, `Created VideoPlaybackAbrRequest (${requestNumber}):`, videoPlaybackAbrRequest);
+        this.logger.debug(TAG, `Created VideoPlaybackAbrRequest (${requestNumber}-${scopeId}):`, videoPlaybackAbrRequest);
 
       request.body = VideoPlaybackAbrRequest.encode(videoPlaybackAbrRequest).finish();
 
@@ -264,9 +341,11 @@ export class SabrStreamingAdapter {
         isSABR: true,
         isInit: request.segment.isInit(),
         byteRange: parseRangeHeader(request.headers.Range),
-        timestamp: Date.now()
+        timestamp: Date.now(),
+        scopeId
       });
     } else {
+      const state = this.getScopeState();
       const webPoToken = this.onMintPoTokenCallback ? await this.onMintPoTokenCallback() : undefined;
 
       // Handle simple UMP requests.
@@ -288,7 +367,7 @@ export class SabrStreamingAdapter {
           originalUri.searchParams.set('range', request.headers.Range?.split('=')[1]);
       }
 
-      const requestNumber = String(this.requestNumber++);
+      const requestNumber = String(state.requestNumber++);
       originalUri.searchParams.set('rn', requestNumber);
 
       request.url = originalUri.toString();
@@ -297,7 +376,8 @@ export class SabrStreamingAdapter {
       this.requestMetadataManager.metadataMap.set(requestNumber, {
         isUMP: true,
         isSABR: false,
-        timestamp: Date.now()
+        timestamp: Date.now(),
+        scopeId: this.scopeId
       });
     }
 
@@ -324,32 +404,34 @@ export class SabrStreamingAdapter {
       videoFormat?: SabrFormat;
     }
   ): Promise<VideoPlaybackAbrRequest> {
-    if (!this.ustreamerConfig) {
+    const state = this.getScopeState();
+
+    if (!state.ustreamerConfig) {
       throw new SabrAdapterError('Ustreamer config not set');
     }
 
     const streamerContext: StreamerContext = {
-      poToken: this.onMintPoTokenCallback ? base64ToU8(await this.onMintPoTokenCallback()) : undefined,
-      playbackCookie: this.lastPlaybackCookie ? PlaybackCookie.encode(this.lastPlaybackCookie).finish() : undefined,
-      clientInfo: this.options.clientInfo,
+      poToken: state.poToken ? base64ToU8(state.poToken) : undefined,
+      playbackCookie: state.lastPlaybackCookie ? PlaybackCookie.encode(state.lastPlaybackCookie).finish() : undefined,
+      clientInfo: state.clientInfo,
       sabrContexts: [],
       unsentSabrContexts: []
     };
 
-    for (const ctxUpdate of this.sabrContexts.values()) {
-      if (this.activeSabrContextTypes.has(<number>ctxUpdate.type)) {
+    for (const ctxUpdate of state.sabrContexts.values()) {
+      if (state.activeSabrContextTypes.has(<number>ctxUpdate.type)) {
         streamerContext.sabrContexts.push(ctxUpdate);
       } else {
         streamerContext.unsentSabrContexts.push(<number>ctxUpdate.type);
       }
     }
     
-    this.lastPlayerTimeSecs = this.playerAdapter.getPlayerTime();
+    state.lastPlayerTimeSecs = this.playerAdapter.getPlayerTime();
 
     return {
       clientAbrState: {
         playbackRate: this.playerAdapter.getPlaybackRate(),
-        playerTimeMs: Math.round((request.segment.getStartTime() ?? this.lastPlayerTimeSecs) * 1000).toString(),
+        playerTimeMs: Math.round((request.segment.getStartTime() ?? state.lastPlayerTimeSecs) * 1000).toString(),
         clientViewportIsFlexible: false,
         bandwidthEstimate: Math.round(this.playerAdapter.getBandwidthEstimate() || 0).toString(),
         drcEnabled: currentFormat?.isDrc ?? false,
@@ -361,7 +443,7 @@ export class SabrStreamingAdapter {
       preferredAudioFormatIds: [ activeFormats.audioFormat || {} ],
       preferredVideoFormatIds: [ activeFormats.videoFormat || {} ],
       preferredSubtitleFormatIds: [],
-      videoPlaybackUstreamerConfig: base64ToU8(this.ustreamerConfig),
+      videoPlaybackUstreamerConfig: base64ToU8(state.ustreamerConfig),
       streamerContext,
       field1000: []
     };
@@ -388,7 +470,8 @@ export class SabrStreamingAdapter {
   private addBufferingInfoToAbrRequest(
     videoPlaybackAbrRequest: VideoPlaybackAbrRequest,
     currentFormat: SabrFormat,
-    activeFormats: { audioFormat?: SabrFormat; videoFormat?: SabrFormat }
+    activeFormats: { audioFormat?: SabrFormat; videoFormat?: SabrFormat },
+    scopeState: ScopeState
   ) {
     let formatToDiscard: SabrFormat | undefined;
 
@@ -399,7 +482,7 @@ export class SabrStreamingAdapter {
 
       const activeFormatKey = fromFormat(activeFormat);
       const shouldDiscard = currentFormatKey !== activeFormatKey;
-      const initializedFormat = this.initializedFormats.get(activeFormatKey || '');
+      const initializedFormat = scopeState.initializedFormats.get(activeFormatKey || '');
       
       const bufferedRange = shouldDiscard
         ? this.createFullBufferRange(activeFormat)
@@ -471,13 +554,14 @@ export class SabrStreamingAdapter {
     const requestMetadata = this.requestMetadataManager.getRequestMetadata(response.url, true);
     if (!requestMetadata) return response;
 
-    const { streamInfo, format, byteRange, isSABR } = requestMetadata;
+    const { streamInfo, format, byteRange, isSABR, scopeId } = requestMetadata;
     if (!streamInfo) return response;
+    const state = this.getScopeStateById(scopeId);
 
     const retry = async () => {
       const formatType = format?.width ? 'video' : 'audio';
       const formatKey = fromFormat(format) || '';
-      const url = new URL(`${SABR_CONSTANTS.PROTOCOL}//${formatType}?${SABR_CONSTANTS.KEY_PARAM}=${formatKey}`);
+      const url = new URL(`${SABR_CONSTANTS.PROTOCOL}//${formatType}?${SABR_CONSTANTS.KEY_PARAM}=${formatKey}:${scopeId}`);
       return await this.makeFollowupRequest(response, url.toString(), isSABR, byteRange);
     };
 
@@ -494,10 +578,10 @@ export class SabrStreamingAdapter {
       this.logger.info(TAG, `Redirecting to ${redirectUrl}`);
 
       if (isSABR) {
-        this.serverAbrStreamingUrl = streamInfo.redirect?.url;
+        state.serverAbrStreamingUrl = streamInfo.redirect?.url;
         const formatType = format?.width ? 'video' : 'audio';
         const formatKey = fromFormat(format) || '';
-        redirectUrl = new URL(`${SABR_CONSTANTS.PROTOCOL}//${formatType}?${SABR_CONSTANTS.KEY_PARAM}=${formatKey}`);
+        redirectUrl = new URL(`${SABR_CONSTANTS.PROTOCOL}//${formatType}?${SABR_CONSTANTS.KEY_PARAM}=${formatKey}:${scopeId}`);
       }
 
       // No media data = follow the redirect immediately.
@@ -507,7 +591,7 @@ export class SabrStreamingAdapter {
     }
 
     if (streamInfo.nextRequestPolicy) {
-      this.lastPlaybackCookie = streamInfo.nextRequestPolicy?.playbackCookie;
+      state.lastPlaybackCookie = streamInfo.nextRequestPolicy?.playbackCookie;
       const delayMs = streamInfo.nextRequestPolicy.backoffTimeMs || 0;
 
       if (delayMs > 0 && !this.activeDelayPromise) {
@@ -524,35 +608,35 @@ export class SabrStreamingAdapter {
 
     if (streamInfo.sabrContextSendingPolicy) {
       for (const startPolicy of streamInfo.sabrContextSendingPolicy.startPolicy) {
-        if (!this.activeSabrContextTypes.has(startPolicy)) {
-          this.activeSabrContextTypes.add(startPolicy);
+        if (!state.activeSabrContextTypes.has(startPolicy)) {
+          state.activeSabrContextTypes.add(startPolicy);
           this.logger.debug(TAG, `Activated SABR context for type ${startPolicy}`);
         }
       }
 
       for (const stopPolicy of streamInfo.sabrContextSendingPolicy.stopPolicy) {
-        if (this.activeSabrContextTypes.has(stopPolicy)) {
-          this.activeSabrContextTypes.delete(stopPolicy);
+        if (state.activeSabrContextTypes.has(stopPolicy)) {
+          state.activeSabrContextTypes.delete(stopPolicy);
           this.logger.debug(TAG, `Deactivated SABR context for type ${stopPolicy}`);
         }
       }
 
       for (const discardPolicy of streamInfo.sabrContextSendingPolicy.discardPolicy) {
-        if (this.sabrContexts.has(discardPolicy)) {
-          this.sabrContexts.delete(discardPolicy);
+        if (state.sabrContexts.has(discardPolicy)) {
+          state.sabrContexts.delete(discardPolicy);
           this.logger.debug(TAG, `Discarded SABR context for type ${discardPolicy}`);
         }
       }
     }
 
     if (streamInfo.sabrContextUpdate && (streamInfo.sabrContextUpdate.type !== undefined && streamInfo.sabrContextUpdate.value?.length)) {
-      if (!this.sabrContexts.has(streamInfo.sabrContextUpdate.type) || streamInfo.sabrContextUpdate.writePolicy === SabrContextWritePolicy.OVERWRITE) {
+      if (!state.sabrContexts.has(streamInfo.sabrContextUpdate.type) || streamInfo.sabrContextUpdate.writePolicy === SabrContextWritePolicy.OVERWRITE) {
         this.logger.debug(TAG, `Received SABR context update (type: ${streamInfo.sabrContextUpdate.type}, writePolicy: ${SabrContextWritePolicy[<number>streamInfo.sabrContextUpdate.writePolicy]} sendByDefault: ${streamInfo.sabrContextUpdate.sendByDefault})`);
-        this.sabrContexts.set(streamInfo.sabrContextUpdate.type, streamInfo.sabrContextUpdate);
+        state.sabrContexts.set(streamInfo.sabrContextUpdate.type, streamInfo.sabrContextUpdate);
       }
 
       if (streamInfo.sabrContextUpdate.sendByDefault) {
-        this.activeSabrContextTypes.add(streamInfo.sabrContextUpdate.type);
+        state.activeSabrContextTypes.add(streamInfo.sabrContextUpdate.type);
       }
 
       // Retry if we got no media data.
@@ -564,7 +648,7 @@ export class SabrStreamingAdapter {
     // Try reloading the streaming data, if possible. 
     if (streamInfo.reloadPlaybackContext && this.onReloadPlayerResponseCallback) {
       this.logger.info(TAG, 'Server requested player reload with new parameters:', streamInfo.reloadPlaybackContext);
-      await this.onReloadPlayerResponseCallback(streamInfo.reloadPlaybackContext);
+      await this.onReloadPlayerResponseCallback(streamInfo.reloadPlaybackContext, scopeId);
       return retry();
     }
 
@@ -574,7 +658,7 @@ export class SabrStreamingAdapter {
       if (streamInfo.mediaHeader.isInitSeg)
         return;
 
-      const initializedFormat = this.initializedFormats.get(formatKey) || {} as InitializedFormat;
+      const initializedFormat = state.initializedFormats.get(formatKey) || {} as InitializedFormat;
 
       initializedFormat.lastSegmentMetadata = {
         formatId: streamInfo.mediaHeader.formatId!,
@@ -585,7 +669,7 @@ export class SabrStreamingAdapter {
         timescale: streamInfo.mediaHeader.timeRange?.timescale || 1000
       };
 
-      this.initializedFormats.set(formatKey, initializedFormat);
+      state.initializedFormats.set(formatKey, initializedFormat);
     }
 
     return response;
@@ -637,19 +721,16 @@ export class SabrStreamingAdapter {
     this.cacheManager?.dispose();
     this.cacheManager = null;
 
-    this.initializedFormats.clear();
-    this.requestMetadataManager.metadataMap.clear();
-    this.sabrContexts.clear();
-    this.activeSabrContextTypes.clear();
+    for (const state of this.scopeStates.values()) {
+      state.initializedFormats.clear();
+      state.sabrContexts.clear();
+      state.activeSabrContextTypes.clear();
+    }
 
-    this.lastPlaybackCookie = undefined;
-    this.lastPlayerTimeSecs = 0;
-    this.sabrFormats = [];
-    this.serverAbrStreamingUrl = undefined;
-    this.ustreamerConfig = undefined;
+    this.requestMetadataManager.metadataMap.clear();
     this.activeDelayPromise = null;
     this.playerAdapter.dispose();
-    this.requestNumber = 0;
+    this.scopeStates.clear();
 
     this.onReloadPlayerResponseCallback = undefined;
     this.onSnackbarMessageCallback = undefined;

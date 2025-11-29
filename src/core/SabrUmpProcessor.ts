@@ -1,4 +1,4 @@
-import { concatenateChunks, type CacheManager } from '../utils/index.js';
+import { concatenateChunks, Logger, type CacheManager } from '../utils/index.js';
 
 import { createSegmentCacheKey, fromFormat, fromMediaHeader } from '../utils/formatKeyUtils.js';
 
@@ -49,6 +49,9 @@ export class SabrUmpProcessor {
   private readonly formatInitMetadata: FormatInitializationMetadata[] = [];
   private desiredHeaderId?: number;
   private partialSegments = new Map<number, Segment>();
+  private readonly logger = Logger.getInstance();
+
+  private readonly tag = 'SabrUmpProcessor';
 
   private readonly umpPartHandlers = new Map<UMPPartId, UmpPartHandler>([
     [ UMPPartId.FORMAT_INITIALIZATION_METADATA, this.handleFormatInitMetadata.bind(this) ],
@@ -90,6 +93,7 @@ export class SabrUmpProcessor {
 
       this.partialPart = ump.read((part: Part) => {
         const handler = this.umpPartHandlers.get(part.type);
+        this.logger.debug(this.tag, `Received UMP part: ${UMPPartId[part.type] ?? part.type} (scope: ${this.requestMetadata.scopeId})`);
         const result = handler?.(part);
         if (result) {
           this.partialPart = undefined;
