@@ -272,7 +272,7 @@ export class SabrStreamingAdapter {
       }
       const formatKey = keyParam.slice(0, lastColon);
       const scopeId = keyParam.slice(lastColon + 1);
-      this.logger.debug(TAG, `Processing SABR request from ${keyParam} for formatKey=${formatKey}, scopeId=${scopeId}`);
+      // this.logger.debug(TAG, `Processing SABR request from ${keyParam} for formatKey=${formatKey}, scopeId=${scopeId}`);
       if (!formatKey || !scopeId) {
         throw new SabrAdapterError(`Invalid SABR key parameter: ${keyParam}`);
       }
@@ -304,7 +304,8 @@ export class SabrStreamingAdapter {
        * If the player's current time is earlier than the last recorded time (e.g., the user seeks backward), we clear the initialized format metadata.
        * This prevents the adapter from using stale data, which could lead to requesting segments that are ahead of the new playback position.
        */
-      if (this.playerAdapter.getPlayerTime() < state.lastPlayerTimeSecs) {
+      const segmentStartTime = request.segment.getStartTime();
+      if (segmentStartTime != null && segmentStartTime < state.lastPlayerTimeSecs) {
         state.initializedFormats.clear();
       }
       
@@ -312,7 +313,12 @@ export class SabrStreamingAdapter {
       if (!activeFormats.audioFormat && !activeFormats.videoFormat) {
         throw new SabrAdapterError('Could not determine active formats for current request.');
       }
-      const videoPlaybackAbrRequest = await this.createVideoPlaybackAbrRequest(request, currentFormat, activeFormats);
+      const videoPlaybackAbrRequest = await this.createVideoPlaybackAbrRequest(
+        request,
+        currentFormat,
+        activeFormats,
+        segmentStartTime
+      );
 
       if (currentFormat.height) {
         videoPlaybackAbrRequest.clientAbrState!.stickyResolution = currentFormat.height;
@@ -400,7 +406,8 @@ export class SabrStreamingAdapter {
     activeFormats: {
       audioFormat?: SabrFormat;
       videoFormat?: SabrFormat;
-    }
+    },
+    segmentStartTime?: number | null
   ): Promise<VideoPlaybackAbrRequest> {
     const state = this.getScopeState();
 
@@ -408,7 +415,6 @@ export class SabrStreamingAdapter {
       throw new SabrAdapterError('Ustreamer config not set');
     }
 
-    const segmentStartTime = request.segment.getStartTime();
     const playerTimeSecs = segmentStartTime ?? state.lastPlayerTimeSecs;
     if (segmentStartTime == null && this.options.enableVerboseRequestLogging) {
       this.logger.warn(TAG, `Falling back to player time for playerTimeMs (scope=${this.scopeId})`, {
@@ -438,7 +444,7 @@ export class SabrStreamingAdapter {
       }
     }
     
-    state.lastPlayerTimeSecs = this.playerAdapter.getPlayerTime();
+    state.lastPlayerTimeSecs = playerTimeSecs;
 
     return {
       clientAbrState: {
