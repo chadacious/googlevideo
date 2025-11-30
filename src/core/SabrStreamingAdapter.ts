@@ -29,6 +29,7 @@ import type {
 } from '../types/sabrStreamingAdapterTypes.js';
 
 import type { FormatStream, SabrFormat } from '../types/shared.js';
+import { ROOT_SCOPE } from '../utils/sabrManifestParser.js';
 import type { SabrManifestMetadata, SabrManifestMetadataByScope } from '../utils/sabrManifestParser.js';
 
 interface InitializedFormat {
@@ -60,6 +61,7 @@ interface ScopeState {
 }
 
 const TAG = 'SabrStreamingAdapter';
+const DEFAULT_SCOPE = ROOT_SCOPE;
 
 export const SABR_CONSTANTS = {
   PROTOCOL: 'sabr:',
@@ -266,13 +268,19 @@ export class SabrStreamingAdapter {
 
     if (originalUri.protocol === SABR_CONSTANTS.PROTOCOL) {
       const keyParam = originalUri.searchParams.get(SABR_CONSTANTS.KEY_PARAM) || '';
+      const colonCount = (keyParam.match(/:/g) || []).length;
       const lastColon = keyParam.lastIndexOf(':');
-      if (lastColon === -1) {
-        throw new SabrAdapterError(`Invalid SABR key parameter: ${keyParam}`);
+      let formatKey: string | undefined;
+      let scopeId: string | undefined;
+
+      if (colonCount >= 2 && lastColon !== -1) {
+        formatKey = keyParam.slice(0, lastColon);
+        scopeId = keyParam.slice(lastColon + 1);
+      } else {
+        formatKey = keyParam;
+        scopeId = DEFAULT_SCOPE;
       }
-      const formatKey = keyParam.slice(0, lastColon);
-      const scopeId = keyParam.slice(lastColon + 1);
-      // this.logger.debug(TAG, `Processing SABR request from ${keyParam} for formatKey=${formatKey}, scopeId=${scopeId}`);
+
       if (!formatKey || !scopeId) {
         throw new SabrAdapterError(`Invalid SABR key parameter: ${keyParam}`);
       }
