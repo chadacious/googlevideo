@@ -57,7 +57,6 @@ interface ScopeState {
   initializedFormats: Map<string, InitializedFormat>;
   lastPlaybackCookie?: PlaybackCookie;
   lastPlayerTimeSecs: number;
-  requestNumber: number;
 }
 
 const TAG = 'SabrStreamingAdapter';
@@ -98,6 +97,7 @@ export class SabrStreamingAdapter {
 
   private options: SabrOptions;
   private cacheManager: CacheManager | null = null;
+  private requestNumber = 0;
 
   private activeDelayPromise: Promise<void> | null = null;
   private onReloadPlayerResponseCallback?: OnReloadPlayerResponseCb;
@@ -230,8 +230,7 @@ export class SabrStreamingAdapter {
       activeSabrContextTypes: existingState?.activeSabrContextTypes ?? new Set(),
       initializedFormats: existingState?.initializedFormats ?? new Map(),
       lastPlaybackCookie: existingState?.lastPlaybackCookie,
-      lastPlayerTimeSecs: existingState?.lastPlayerTimeSecs ?? 0,
-      requestNumber: existingState?.requestNumber ?? 0
+      lastPlayerTimeSecs: existingState?.lastPlayerTimeSecs ?? 0
     };
   }
 
@@ -287,7 +286,7 @@ export class SabrStreamingAdapter {
       if (this.activeDelayPromise)
         await this.activeDelayPromise;
 
-      const requestNumber = String(state.requestNumber++);
+      const requestNumber = String(this.requestNumber++);
 
       // Set the request number in the URL so we can identify it later (and also for the server).
       const sabrUrl = new URL(state.serverAbrStreamingUrl || '');
@@ -345,7 +344,6 @@ export class SabrStreamingAdapter {
         scopeId
       });
     } else {
-      const state = this.getScopeState();
       const webPoToken = this.onMintPoTokenCallback ? await this.onMintPoTokenCallback() : undefined;
 
       // Handle simple UMP requests.
@@ -367,7 +365,7 @@ export class SabrStreamingAdapter {
           originalUri.searchParams.set('range', request.headers.Range?.split('=')[1]);
       }
 
-      const requestNumber = String(state.requestNumber++);
+      const requestNumber = String(this.requestNumber++);
       originalUri.searchParams.set('rn', requestNumber);
 
       request.url = originalUri.toString();
@@ -731,6 +729,7 @@ export class SabrStreamingAdapter {
     this.activeDelayPromise = null;
     this.playerAdapter.dispose();
     this.scopeStates.clear();
+    this.requestNumber = 0;
 
     this.onReloadPlayerResponseCallback = undefined;
     this.onSnackbarMessageCallback = undefined;
