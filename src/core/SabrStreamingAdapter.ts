@@ -411,15 +411,15 @@ export class SabrStreamingAdapter {
     const segmentStartTime = request.segment.getStartTime();
     const playerTimeSecs = segmentStartTime ?? state.lastPlayerTimeSecs;
     if (segmentStartTime == null && this.options.enableVerboseRequestLogging) {
-      this.logger.debug(TAG, `Falling back to player time for playerTimeMs (scope=${this.scopeId})`, {
+      this.logger.warn(TAG, `Falling back to player time for playerTimeMs (scope=${this.scopeId})`, {
         playerTimeSecs,
         requestUrl: request.url
       });
-    } else {
-      this.logger.debug(TAG, `Using segment start time for playerTimeMs (scope=${this.scopeId})`, {
-        playerTimeSecs,
-        requestUrl: request.url
-      });
+    // } else {
+    //   this.logger.debug(TAG, `Using segment start time for playerTimeMs (scope=${this.scopeId})`, {
+    //     playerTimeSecs,
+    //     requestUrl: request.url
+    //   });
     }
 
     const streamerContext: StreamerContext = {

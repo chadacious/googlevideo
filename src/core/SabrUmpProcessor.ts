@@ -93,7 +93,7 @@ export class SabrUmpProcessor {
 
       this.partialPart = ump.read((part: Part) => {
         const handler = this.umpPartHandlers.get(part.type);
-        this.logger.debug(this.tag, `Received UMP part: ${UMPPartId[part.type] ?? part.type} (scope: ${this.requestMetadata.scopeId})`);
+        // this.logger.debug(this.tag, `Received UMP part: ${UMPPartId[part.type] ?? part.type} (scope: ${this.requestMetadata.scopeId})`);
         const result = handler?.(part);
         if (result) {
           this.partialPart = undefined;
