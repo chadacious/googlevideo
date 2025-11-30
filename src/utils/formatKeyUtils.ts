@@ -46,12 +46,14 @@ export function fromFormatInitializationMetadata(
  */
 export function createSegmentCacheKey(
   mediaHeader: MediaHeader,
-  format?: SabrFormat
+  format?: SabrFormat,
+  scopeId?: string
 ): string {
+  const scopePrefix = scopeId ? `${scopeId}:` : '';
   if (mediaHeader.isInitSeg && format) {
-    return `${mediaHeader.itag}:${mediaHeader.xtags || ''}:${format.contentLength || ''}:${format.mimeType || ''}`;
+    return `${scopePrefix}${mediaHeader.itag}:${mediaHeader.xtags || ''}:${format.contentLength || ''}:${format.mimeType || ''}`;
   }
-  return `${mediaHeader.startRange || '0'}-${mediaHeader.itag}-${mediaHeader.xtags || ''}`;
+  return `${scopePrefix}${mediaHeader.startRange || '0'}-${mediaHeader.itag}-${mediaHeader.xtags || ''}`;
 }
 
 /**
@@ -73,7 +75,8 @@ export function createSegmentCacheKeyFromMetadata(
 
   return createSegmentCacheKey(
     pseudoMediaHeader,
-    requestMetadata.isInit ? requestMetadata.format : undefined
+    requestMetadata.isInit ? requestMetadata.format : undefined,
+    requestMetadata.scopeId
   );
 }
 

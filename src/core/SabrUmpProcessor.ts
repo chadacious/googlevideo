@@ -206,7 +206,7 @@ export class SabrUmpProcessor {
       if (this.requestMetadata.isInit && this.requestMetadata.byteRange && this.requestMetadata.format) {
         if (this.cacheManager) {
           this.cacheManager.setInitSegment(
-            createSegmentCacheKey(segment.mediaHeader, this.requestMetadata.format),
+            createSegmentCacheKey(segment.mediaHeader, this.requestMetadata.format, this.requestMetadata.scopeId),
             segmentData
           );
         }
