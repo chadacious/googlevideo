@@ -4,5 +4,4 @@
  */
 
 export * from '../core/SabrStream.js';
-export * from '../core/ScopedSabrStreamManager.js';
 export type * from '../types/sabrStreamTypes.js';

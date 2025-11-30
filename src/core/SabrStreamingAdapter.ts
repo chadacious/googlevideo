@@ -408,6 +408,20 @@ export class SabrStreamingAdapter {
       throw new SabrAdapterError('Ustreamer config not set');
     }
 
+    const segmentStartTime = request.segment.getStartTime();
+    const playerTimeSecs = segmentStartTime ?? state.lastPlayerTimeSecs;
+    if (segmentStartTime == null && this.options.enableVerboseRequestLogging) {
+      this.logger.debug(TAG, `Falling back to player time for playerTimeMs (scope=${this.scopeId})`, {
+        playerTimeSecs,
+        requestUrl: request.url
+      });
+    } else {
+      this.logger.debug(TAG, `Using segment start time for playerTimeMs (scope=${this.scopeId})`, {
+        playerTimeSecs,
+        requestUrl: request.url
+      });
+    }
+
     const streamerContext: StreamerContext = {
       poToken: state.poToken ? base64ToU8(state.poToken) : undefined,
       playbackCookie: state.lastPlaybackCookie ? PlaybackCookie.encode(state.lastPlaybackCookie).finish() : undefined,
@@ -429,7 +443,7 @@ export class SabrStreamingAdapter {
     return {
       clientAbrState: {
         playbackRate: this.playerAdapter.getPlaybackRate(),
-        playerTimeMs: Math.round((request.segment.getStartTime() ?? state.lastPlayerTimeSecs) * 1000).toString(),
+        playerTimeMs: Math.round(playerTimeSecs * 1000).toString(),
         clientViewportIsFlexible: false,
         bandwidthEstimate: Math.round(this.playerAdapter.getBandwidthEstimate() || 0).toString(),
         drcEnabled: currentFormat?.isDrc ?? false,
