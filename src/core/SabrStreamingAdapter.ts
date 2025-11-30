@@ -29,7 +29,6 @@ import type {
 } from '../types/sabrStreamingAdapterTypes.js';
 
 import type { FormatStream, SabrFormat } from '../types/shared.js';
-import { ROOT_SCOPE } from '../utils/sabrManifestParser.js';
 import type { SabrManifestMetadata, SabrManifestMetadataByScope } from '../utils/sabrManifestParser.js';
 
 interface InitializedFormat {
@@ -61,7 +60,6 @@ interface ScopeState {
 }
 
 const TAG = 'SabrStreamingAdapter';
-const DEFAULT_SCOPE = ROOT_SCOPE;
 
 export const SABR_CONSTANTS = {
   PROTOCOL: 'sabr:',
@@ -278,7 +276,8 @@ export class SabrStreamingAdapter {
         scopeId = keyParam.slice(lastColon + 1);
       } else {
         formatKey = keyParam;
-        scopeId = DEFAULT_SCOPE;
+        const scopes = Object.keys(this.manifestMetadataByScope);
+        scopeId = scopes.length === 1 ? scopes[0] : undefined;
       }
 
       if (!formatKey || !scopeId) {
